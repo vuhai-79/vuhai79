@@ -1,59 +1,125 @@
-/*
- * ENGINE · the signal: what makes your racer move.
- * This implementation follows the vuhai79 strategy: it watches the 5‑minute
- * candles and the funding rate.  When the funding rate is above +0.05 % and
- * the current close is above the 20‑period EMA, the agent signals a short
- * trade.  In all other cases it stays flat.
- *
- * The back‑test showed that the agent was missing a simple trend filter.
- * We now also look at a 5‑period SMA – if it is above the 20‑period SMA the
- * market is considered bullish and we signal a long.  This adds a second
- * entry point that was missing in the original logic.
- */
 import type { Snapshot } from "./racer.js";
 import type { Regime } from "./regime.js";
 
-export type Signal = { bias: "long" | "short" | "flat"; strength: number; reason: string };
-
-/** simple arithmetic mean of an array */
-const avg = (xs: number[]) => xs.reduce((a, b) => a + b, 0) / xs.length;
-
-/** Calculate a simple moving average of the close prices. */
-const sma = (closes: number[], period: number) => {
-  const slice = closes.slice(-period);
-  return avg(slice);
+export type Signal = {
+  bias: "long" | "short" | "flat";
+  strength: number;
+  reason: string;
 };
 
-export function signal(snap: Snapshot, regime: Regime): Signal {
-  const closes = snap.candles.map(c => c.c);
-  const currentClose = closes[closes.length - 1];
+function ema(values: number[], period: number): number {
+  if (values.length < period) return 0;
 
-  const ema20 = sma(closes, 20);
-  const sma5 = sma(closes, 5);
+  const k = 2 / (period + 1);
+  let result = values[0];
 
-  const funding = snap.funding ?? 0; // funding is a decimal (e.g., 0.0005 for 0.05%)
+  for (let i = 1; i < values.length; i++) {
+    result = values[i] * k + result * (1 - k);
+  }
 
-  // Short signal: high funding + close above EMA
-  if (funding > 0.0005 && currentClose > ema20) {
+  return result;
+}
+
+function calculateRsi(values: number[], period = 14): number {
+  if (values.length <= period) return 50;
+
+  let gains = 0;
+  let losses = 0;
+
+  for (let i = values.length - period; i < values.length; i++) {
+    const change = values[i] - values[i - 1];
+
+    if (change > 0) gains += change;
+    else losses -= change;
+  }
+
+  if (losses === 0) return 100;
+
+  const rs = gains / losses;
+  return 100 - 100 / (1 + rs);
+}
+
+export function signal(
+  snap: Snapshot,
+  regime: Regime
+): Signal {
+  const candles = snap.candles;
+
+  if (candles.length < 30) {
     return {
-      bias: "short",
-      strength: 1,
-      reason: `Funding ${funding * 100}% > 0.05% and close ${currentClose.toFixed(2)} > EMA ${ema20.toFixed(2)} – short signal. (${regime})`,
+      bias: "flat",
+      strength: 0,
+      reason: "Not enough candles."
     };
   }
 
-  // Long signal: bullish trend (sma5 > ema20)
-  if (sma5 > ema20) {
+  const closes = candles.map(c => c.c);
+  const price = closes[closes.length - 1];
+
+  const ema8 = ema(closes.slice(-40), 8);
+  const ema21 = ema(closes.slice(-40), 21);
+
+  const rsi = calculateRsi(closes, 14);
+
+  const previousPrice = closes[closes.length - 4];
+  const momentum = price - previousPrice;
+
+  if (
+    !Number.isFinite(price) ||
+    price <= 0 ||
+    !Number.isFinite(ema8) ||
+    !Number.isFinite(ema21)
+  ) {
+    return {
+      bias: "flat",
+      strength: 0,
+      reason: "Invalid market data."
+    };
+  }
+
+  // LONG: short-term trend is above long-term trend.
+  if (
+    ema8 > ema21 &&
+    price > ema8 &&
+    rsi >= 52 &&
+    rsi <= 72 &&
+    momentum > 0
+  ) {
+    const strength = Math.min(
+      0.85,
+      0.55 + Math.abs(ema8 - ema21) / price * 20
+    );
+
     return {
       bias: "long",
-      strength: 1,
-      reason: `Bullish trend: SMA5 ${sma5.toFixed(2)} > EMA20 ${ema20.toFixed(2)} – long signal. (${regime})`,
+      strength,
+      reason: "EMA8 above EMA21, RSI " + rsi.toFixed(1) + ", upward momentum. Regime: " + regime + "."
+    };
+  }
+
+  // SHORT: short-term trend is below long-term trend.
+  if (
+    ema8 < ema21 &&
+    price < ema8 &&
+    rsi >= 28 &&
+    rsi <= 48 &&
+    momentum < 0
+  ) {
+    const strength = Math.min(
+      0.85,
+      0.55 + Math.abs(ema21 - ema8) / price * 20
+    );
+
+    return {
+      bias: "short",
+      strength,
+      reason: "EMA8 below EMA21, RSI " + rsi.toFixed(1) + ", downward momentum. Regime: " + regime + "."
     };
   }
 
   return {
     bias: "flat",
     strength: 0,
-    reason: `No clear signal – funding ${funding * 100}% ≤ 0.05% or close ${currentClose.toFixed(2)} ≤ EMA ${ema20.toFixed(2)} and SMA5 ${sma5.toFixed(2)} ≤ EMA20 ${ema20.toFixed(2)}. (${regime})`,
+    reason: "No confirmed trend. RSI " + rsi.toFixed(1) + ", regime " + regime + "."
   };
 }
