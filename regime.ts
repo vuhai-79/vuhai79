@@ -1,48 +1,64 @@
-/*
- * PIT STRATEGY · what kind of market is this?
- * This implementation classifies the market into three regimes:
- *   - trending: the price is moving away from its 20‑period EMA by more than 2%
- *   - volatile: the recent price volatility (standard deviation of log returns over
- *     the last 20 candles) is higher than 2%
- *   - ranging: otherwise – the price stays close to its EMA and volatility is low
- */
 import type { Snapshot } from "./racer.js";
 
 export type Regime = "trending" | "ranging" | "volatile" | "unknown";
 
-/**
- * Simple moving average of the last N close prices.
- */
-function ema(candles: number[], period: number): number {
-  const slice = candles.slice(-period);
-  if (slice.length < period) return slice.reduce((a, b) => a + b, 0) / slice.length;
-  return slice.reduce((a, b) => a + b, 0) / period;
+function ema(values: number[], period: number): number {
+  if (values.length < period) return 0;
+
+  const k = 2 / (period + 1);
+  let result = values[0];
+
+  for (let i = 1; i < values.length; i++) {
+    result = values[i] * k + result * (1 - k);
+  }
+
+  return result;
 }
 
-/**
- * Standard deviation of log returns over the last N candles.
- */
-function volatility(candles: number[], period: number): number {
-  const slice = candles.slice(-period);
-  if (slice.length < 2) return 0;
-  const logs = slice.map((c, i) => (i === 0 ? 0 : Math.log(c / slice[i - 1])));
-  const mean = logs.reduce((a, b) => a + b, 0) / logs.length;
-  const varSum = logs.reduce((a, b) => a + (b - mean) ** 2, 0);
-  return Math.sqrt(varSum / logs.length);
+function atr(candles: Snapshot["candles"], period = 20): number {
+  if (candles.length < period + 1) return 0;
+
+  const trs: number[] = [];
+
+  for (let i = candles.length - period; i < candles.length; i++) {
+    const current = candles[i];
+    const previous = candles[i - 1];
+
+    trs.push(
+      Math.max(
+        current.h - current.l,
+        Math.abs(current.h - previous.c),
+        Math.abs(current.l - previous.c)
+      )
+    );
+  }
+
+  return trs.reduce((sum, value) => sum + value, 0) / trs.length;
 }
 
 export function regimeOf(snap: Snapshot): Regime {
-  const closes = snap.candles.map(c => c.c);
-  if (closes.length < 20) return "unknown";
+  const candles = snap.candles;
 
-  const lastClose = closes[closes.length - 1];
-  const ema20 = ema(closes, 20);
-  const diffPct = Math.abs((lastClose - ema20) / ema20);
+  if (candles.length < 30) return "unknown";
 
-  if (diffPct > 0.02) return "trending";
+  const closes = candles.map(c => c.c);
+  const price = closes[closes.length - 1];
 
-  const vol = volatility(closes, 20);
-  if (vol > 0.02) return "volatile";
+  if (!Number.isFinite(price) || price <= 0) return "unknown";
 
-  return "ranging";
+  const atrValue = atr(candles);
+  if (!Number.isFinite(atrValue) || atrValue <= 0) return "unknown";
+
+  const atrPct = atrValue / price;
+  const ema8 = ema(closes.slice(-40), 8);
+  const ema21 = ema(closes.slice(-40), 21);
+  const trendGap = Math.abs(ema8 - ema21) / price;
+
+  if (atrPct >= 0.015) return "volatile";
+
+  if (trendGap < 0.0012 && atrPct < 0.004) {
+    return "ranging";
+  }
+
+  return "trending";
 }
