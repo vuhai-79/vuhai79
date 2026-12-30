@@ -4,7 +4,7 @@
 name: Elyra racer
 on:
   schedule:
-    - cron: "33 */5 * * *"
+    - cron: "17 */5 * * *"
   workflow_dispatch:
   push:
     paths: [".elyra/launch"]
