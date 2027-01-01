@@ -1,146 +1,33 @@
 import type { Snapshot } from "./racer.js";
-import type { Regime } from "./regime.js";
+import { describe, mean, type Regime } from "./regime.js";
 
-export type Signal = {
-  bias: "long" | "short" | "flat";
-  strength: number;
-  reason: string;
-};
-
-function ema(values: number[], period: number): number {
-  if (values.length < period) return 0;
-
-  const k = 2 / (period + 1);
-  let result = values[0];
-
-  for (let i = 1; i < values.length; i++) {
-    result = values[i] * k + result * (1 - k);
+export type Signal={bias:"long"|"short"|"flat";strength:number;reason:string;neutral?:"hold"|"exit"};
+export function signal(s:Snapshot,regime:Regime):Signal{
+  const wait=(reason:string,neutral:"hold"|"exit"="exit"):Signal=>({bias:"flat",strength:0,reason,neutral});
+  const f=describe(s);
+  if(!f||regime==="unknown") return wait("Need usable closed 4h history","hold");
+  const c=s.candles, b=c.at(-1)!, previous=c.at(-2)!;
+  const impulse=(b.c-c.at(-4)!.c)/f.atr;
+  const pressure=mean(c.slice(-5).map(x=>x.h>x.l?(2*x.c-x.h-x.l)/(x.h-x.l):0));
+  const funding=Number(s.funding??0);
+  const allowLong=!Number.isFinite(funding)||funding<=.00065;
+  const allowShort=!Number.isFinite(funding)||funding>=-.00065;
+  const emit=(bias:"long"|"short",strength:number,reason:string):Signal=>({bias,strength:Math.max(0,Math.min(1,strength)),reason});
+  // Follow a fitted price slope when the recent impulse agrees.
+  // Volume-weighted center limits late entries far from typical traded price.
+  if(regime!=="stress" && f.slopeInAtr>.55 && impulse>.10 && f.displacement>-.20 && f.displacement<2.7 && pressure>-.30 && allowLong)
+    return emit("long",.40+.45*f.r2+.10*Math.min(1,impulse),"4h rising regression with positive impulse");
+  if(regime!=="stress" && f.slopeInAtr<-.55 && impulse<-.10 && f.displacement<.20 && f.displacement>-2.7 && pressure<.30 && allowShort)
+    return emit("short",.40+.45*f.r2+.10*Math.min(1,-impulse),"4h falling regression with negative impulse");
+  // In rotational conditions, enter only after the price turns back from
+  // the volume-weighted center's outer band.
+  if(regime==="rotation" && Math.abs(f.slopeInAtr)<1.7){
+    const prevGap=(previous.c-f.centerPrice)/f.atr;
+    if(prevGap<-.75 && b.c>previous.c && f.displacement<.15 && allowLong)
+      return emit("long",.42+.15*Math.min(1,Math.abs(prevGap)),"4h recovery toward volume-weighted center");
+    if(prevGap>.75 && b.c<previous.c && f.displacement>-.15 && allowShort)
+      return emit("short",.42+.15*Math.min(1,Math.abs(prevGap)),"4h rejection toward volume-weighted center");
   }
-
-  return result;
-}
-
-function calculateRsi(values: number[], period = 14): number {
-  if (values.length <= period) return 50;
-
-  let gains = 0;
-  let losses = 0;
-
-  for (let i = values.length - period; i < values.length; i++) {
-    const change = values[i] - values[i - 1];
-
-    if (change > 0) gains += change;
-    else losses -= change;
-  }
-
-  if (losses === 0) return gains > 0 ? 100 : 50;
-
-  const rs = gains / losses;
-  return 100 - 100 / (1 + rs);
-}
-
-export function signal(
-  snap: Snapshot,
-  regime: Regime
-): Signal {
-  const candles = snap.candles;
-
-  if (candles.length < 30) {
-    return {
-      bias: "flat",
-      strength: 0,
-      reason: "Not enough candles."
-    };
-  }
-
-  const closes = candles.map(c => c.c);
-  const price = closes[closes.length - 1];
-
-  if (!Number.isFinite(price) || price <= 0) {
-    return {
-      bias: "flat",
-      strength: 0,
-      reason: "Invalid market price."
-    };
-  }
-
-  const recent = closes.slice(-40);
-  const ema8 = ema(recent, 8);
-  const ema21 = ema(recent, 21);
-  const rsi = calculateRsi(closes, 14);
-
-  const previousPrice = closes[closes.length - 4];
-  const momentum = (price - previousPrice) / previousPrice;
-  const trendGap = Math.abs(ema8 - ema21) / price;
-
-  if (
-    !Number.isFinite(ema8) ||
-    !Number.isFinite(ema21) ||
-    !Number.isFinite(rsi) ||
-    !Number.isFinite(momentum)
-  ) {
-    return {
-      bias: "flat",
-      strength: 0,
-      reason: "Invalid indicator data."
-    };
-  }
-
-  const volatile = regime === "volatile";
-  const ranging = regime === "ranging";
-
-  const longRsiMax = volatile ? 72 : 76;
-  const shortRsiMin = volatile ? 28 : 24;
-
-  const longTrend =
-    ema8 > ema21 &&
-    price > ema8 &&
-    momentum > 0 &&
-    rsi >= (volatile ? 54 : ranging ? 50 : 48) &&
-    rsi <= longRsiMax;
-
-  const shortTrend =
-    ema8 < ema21 &&
-    price < ema8 &&
-    momentum < 0 &&
-    rsi <= (volatile ? 46 : ranging ? 50 : 52) &&
-    rsi >= shortRsiMin;
-
-  const strongEnough = !volatile || trendGap >= 0.0012;
-
-  const strength = Math.min(
-    0.90,
-    Math.max(
-      0.40,
-      0.45 + trendGap * 35 + Math.abs(momentum) * 8
-    )
-  );
-
-  if (longTrend && strongEnough) {
-    return {
-      bias: "long",
-      strength,
-      reason:
-        `LONG: EMA8 above EMA21, RSI ${rsi.toFixed(1)}, ` +
-        `momentum ${(momentum * 100).toFixed(2)}%, regime ${regime}.`
-    };
-  }
-
-  if (shortTrend && strongEnough) {
-    return {
-      bias: "short",
-      strength,
-      reason:
-        `SHORT: EMA8 below EMA21, RSI ${rsi.toFixed(1)}, ` +
-        `momentum ${(momentum * 100).toFixed(2)}%, regime ${regime}.`
-    };
-  }
-
-  return {
-    bias: "flat",
-    strength: 0,
-    reason:
-      `No confirmed direction. RSI ${rsi.toFixed(1)}, ` +
-      `regime ${regime}.`
-  };
+  if(regime==="stress") return wait("4h volatility stress: flat");
+  return wait("No new confirmed regression or rotation entry");
 }
