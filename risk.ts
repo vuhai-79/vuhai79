@@ -1,78 +1,20 @@
 import type { Snapshot } from "./racer.js";
 import type { Signal } from "./signal.js";
-import type { Regime } from "./regime.js";
+import { describe, regimeOf } from "./regime.js";
 
-function atr(
-  candles: Snapshot["candles"],
-  period = 20
-): number {
-  if (candles.length < period + 1) return 0;
-
-  let sum = 0;
-
-  for (let i = candles.length - period; i < candles.length; i++) {
-    const current = candles[i];
-    const previous = candles[i - 1];
-
-    const tr = Math.max(
-      current.h - current.l,
-      Math.abs(current.h - previous.c),
-      Math.abs(current.l - previous.c)
-    );
-
-    sum += tr;
-  }
-
-  return sum / period;
-}
-
-export function sizeAndStops(
-  snap: Snapshot,
-  sig: Signal,
-  regime: Regime
-): { size: number; stop: number; take: number } {
-  const candles = snap.candles;
-
-  if (candles.length < 21) {
-    return { size: 0, stop: 0, take: 0 };
-  }
-
-  const lastClose = candles[candles.length - 1].c;
-  const atrValue = atr(candles);
-
-  if (
-    !Number.isFinite(lastClose) ||
-    lastClose <= 0 ||
-    !Number.isFinite(atrValue) ||
-    atrValue <= 0
-  ) {
-    return { size: 0, stop: lastClose, take: lastClose };
-  }
-
-  const baseSize = 0.18 + sig.strength * 0.35;
-
-  let volatilityFactor = 1;
-
-  if (regime === "volatile") volatilityFactor = 0.55;
-  else if (regime === "ranging") volatilityFactor = 0.80;
-  else if (regime === "unknown") volatilityFactor = 0.65;
-
-  const atrPct = atrValue / lastClose;
-
-  if (atrPct >= 0.02) volatilityFactor *= 0.75;
-
-  const size = Math.max(
-    0,
-    Math.min(0.60, baseSize * volatilityFactor)
-  );
-
-  const direction = sig.bias === "long" ? 1 : -1;
-
-  const stopDistance = atrValue * 1.5;
-  const takeDistance = atrValue * 2;
-
-  const stop = lastClose - direction * stopDistance;
-  const take = lastClose + direction * takeDistance;
-
-  return { size, stop, take };
+export const BASE_TARGET=.20;
+export const MAX_TARGET=1;
+export function sizeAndStops(s:Snapshot,sig:Signal):{size:number;stop:number|null;take:number|null}{
+  const f=describe(s);
+  if(!f||sig.bias==="flat"||!Number.isFinite(sig.strength)||f.atrPct>=.045)
+    return {size:0,stop:null,take:null};
+  const confidence=Math.max(0,Math.min(1,sig.strength));
+  const volFactor=Math.min(2.1,.014/f.atrPct);
+  const regimeFactor=regimeOf(s)==="rotation"?.72:regimeOf(s)==="stress"?.48:1;
+  const raw=BASE_TARGET*(.45+2.15*confidence)*volFactor*regimeFactor;
+  // A positive entry can be below .10; rounding is protocol precision only.
+  const size=Math.round(Math.min(MAX_TARGET,raw)*100)/100;
+  const p=s.candles.at(-1)!.c,dir=sig.bias==="long"?1:-1;
+  const distance=f.atr*(regimeFactor===1?1.8:1.4);
+  return {size,stop:p-dir*distance,take:p+dir*distance*1.8};
 }
