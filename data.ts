@@ -10,7 +10,7 @@ import type { Candle, Snapshot } from "./racer.js";
  */
 export async function candles(
   asset: string,
-  interval = "5m",
+  interval = "4h",
   days = 30
 ): Promise<Candle[]> {
   const endTime = Date.now();
@@ -38,7 +38,7 @@ export async function candles(
     v: string;
   }[];
 
-  return rows.map(x => ({
+  return rows.filter(x => interval !== "4h" || x.t + 14400000 <= endTime).map(x => ({
     t: x.t,
     o: +x.o,
     h: +x.h,
@@ -140,16 +140,17 @@ export async function openInterest(asset: string): Promise<number> {
  */
 export async function snapshot(
   asset: string,
-  interval = "5m"
+  interval = "4h"
 ): Promise<Snapshot> {
   const [c, f, oi] = await Promise.all([
     candles(asset, interval, 30),
-    fundingRate(asset),
-    openInterest(asset),
+    fundingRate(asset).catch(() => undefined),
+    openInterest(asset).catch(() => undefined),
   ]);
 
   // Keep only the most recent 60 candles for speed.
   const recent = c.slice(-60);
+  if (interval === "4h" && (!recent.length || Date.now() - (recent.at(-1)!.t+14400000) >= 14400000)) throw new Error("Stale 4h market candles");
 
   return {
     asset,
