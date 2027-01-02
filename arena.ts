@@ -1,16 +1,12 @@
-
 import { account, signMessage } from "./elyra-sdk/eth.js";
 import { snapshot } from "./data.js";
 import { decide, targetForDecision } from "./racer.js";
 
-const ARENA =
-  process.env.ARENA_URL ||
+const ARENA = process.env.ARENA_URL ||
   "https://elyraprotocol.com/api/arena";
 
 const MARKETS = ["BTC", "ETH", "SOL"];
 const EVERY_MINUTES = 15;
-
-// Nick phụ: Racer private key is stored as AGENT_KEY
 const key = process.env.RACER_KEY || process.env.AGENT_KEY;
 
 if (!key) {
@@ -20,28 +16,23 @@ if (!key) {
 }
 
 const me = account(key);
-
 const held: Record<string, number> = {};
-
 const sleep = (ms: number) =>
   new Promise(resolve => setTimeout(resolve, ms));
 
 console.log(
-  `Racer ${me.address} · markets ${MARKETS.join(", ")} · every ${EVERY_MINUTES} min`
+  `Racer ${me.address} · markets ${MARKETS.join(", ")} · 4h · every ${EVERY_MINUTES} min`
 );
 
 async function ping(status: string) {
   const ts = Date.now();
-
   const message =
     `Elyra Arena ping\nracer: ${me.address.toLowerCase()}\nts: ${ts}`;
 
   try {
     const response = await fetch(ARENA, {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json"
-      },
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         action: "ping",
         racer: me.address,
@@ -55,15 +46,12 @@ async function ping(status: string) {
       const result = await response.json().catch(() => ({})) as {
         error?: string
       };
-
-      console.log(
-        `Arena ping: ${result.error ?? response.status}`
-      );
+      console.log(`Arena ping: ${result.error ?? response.status}`);
+    } else {
+      console.log(`Heartbeat: ${status}`);
     }
   } catch (error) {
-    console.log(
-      `Arena not reachable: ${(error as Error).message}`
-    );
+    console.log(`Arena not reachable: ${(error as Error).message}`);
   }
 }
 
@@ -73,15 +61,12 @@ async function send(
   reason: string
 ): Promise<boolean> {
   const ts = Date.now();
-
   const message =
     `Elyra Arena order\nracer: ${me.address.toLowerCase()}\nmarket: ${market}\ntarget: ${target}\nts: ${ts}`;
 
   const response = await fetch(ARENA, {
     method: "POST",
-    headers: {
-      "Content-Type": "application/json"
-    },
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       action: "order",
       racer: me.address,
@@ -95,23 +80,31 @@ async function send(
 
   const result = await response.json().catch(() => ({})) as {
     error?: string;
-    fill?: {
-      price: number;
-      equity: number;
-    };
+    fill?: { price: number; equity: number };
   };
 
-  if (!response.ok) {
-    console.log(
-      `${market}: not executed · ${result.error ?? response.status}`
-    );
+  const error = String(result.error ?? "").trim();
+
+  if (error.toLowerCase().replace(/\.$/, "") ===
+      "nothing to change: the racer already holds that position") {
+    console.log(`${market}: target already held on Arena (${target}).`);
+    return true;
+  }
+
+  if (!response.ok || error) {
+    console.log(`${market}: not executed · ${error || response.status}`);
+    return false;
+  }
+
+  if (!Number.isFinite(result.fill?.price) ||
+      !Number.isFinite(result.fill?.equity)) {
+    console.log(`${market}: missing fill confirmation.`);
     return false;
   }
 
   console.log(
     `${market}: target ${target} · fill ${result.fill?.price} · equity ${result.fill?.equity}`
   );
-
   return true;
 }
 
@@ -122,39 +115,45 @@ for (;;) {
 
   for (const market of MARKETS) {
     try {
-      const decision = await decide(await snapshot(market));
-
+      const decision = await decide(await snapshot(market, "4h"));
       const target = targetForDecision(decision, held[market]);
-      if (target === null) { console.log(market + ": HOLD · " + decision.reason); continue; }
-      if (held[market] === target) {
-        console.log(
-          `${market}: target unchanged (${target})`
-        );
+
+      console.log(
+        `${market}: 4h | signal=${decision.action} | size=${decision.size} | target=${target ?? "HOLD"} | ${decision.reason}`
+      );
+
+      if (target === null) {
+        if (decision.action === "flat") {
+          problem ||= `${market}: ${decision.reason}`;
+          console.log(`${market}: holding existing position; no valid exit.`);
+        } else {
+          console.log(`${market}: rebalance skipped.`);
+        }
         continue;
       }
 
-      const success = await send(
-        market,
-        target,
-        decision.reason
-      );
-
-      if (success) {
-        held[market] = target;
+      if (held[market] === target) {
+        console.log(`${market}: unchanged, no order needed.`);
+        continue;
       }
 
-      await sleep(61_000);
-
+      try {
+        if (await send(market, target, decision.reason)) {
+          held[market] = target;
+        } else {
+          problem ||= `${market}: order not confirmed`;
+        }
+      } finally {
+        await sleep(61_000);
+      }
     } catch (error) {
       const message = (error as Error).message;
-
       console.log(`${market}: ${message}`);
-
       problem ||= `${market}: ${message}`;
     }
   }
 
   await ping(problem ? `error: ${problem}` : "ok");
-
+  console.log(`Next market check in ${EVERY_MINUTES} minutes.`);
   await sleep(EVERY_MINUTES * 60_000);
 }
